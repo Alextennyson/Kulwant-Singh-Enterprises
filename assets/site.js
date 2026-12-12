@@ -18,3 +18,20 @@ if (form) {
     location.href = 'https://wa.me/919971720547?text=' + encodeURIComponent(message);
   });
 }
+
+const navigationGroups = nav.querySelectorAll('.nav-menu');
+navigationGroups.forEach(group => {
+  group.addEventListener('toggle', () => {
+    if (group.open) navigationGroups.forEach(other => { if (other !== group) other.open = false; });
+  });
+  group.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && group.open) {
+      event.stopPropagation();
+      group.open = false;
+      group.querySelector('summary').focus();
+    }
+  });
+});
+document.addEventListener('click', event => {
+  navigationGroups.forEach(group => { if (!group.contains(event.target)) group.open = false; });
+});
