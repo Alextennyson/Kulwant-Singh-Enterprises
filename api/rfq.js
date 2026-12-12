@@ -1,7 +1,7 @@
-const { createHash } = require('node:crypto');
+const { createHash, createHmac } = require('node:crypto');
 
 const limit = 2 * 1024 * 1024;
-const requiredEnv = ['AIRTABLE_TOKEN', 'AIRTABLE_BASE_ID', 'AIRTABLE_RFQ_TABLE', 'RESEND_API_KEY', 'RFQ_FROM', 'RFQ_TO'];
+const requiredEnv = ['KS_RFQ_GOOGLE_URL', 'KS_RFQ_SHARED_SECRET'];
 const fieldNames = [
   'Name', 'Company', 'Email', 'Product', 'Quantity', 'Destination', 'Grade reference',
   'Application', 'Pipe standard', 'Steel grade', 'Outside diameter', 'Wall thickness or schedule',
@@ -20,15 +20,6 @@ function validAttachment(file) {
   if (file.type === 'application/pdf') return /\.pdf$/i.test(file.name) && bytes.subarray(0, 5).toString() === '%PDF-';
   if (file.type === 'image/png') return /\.png$/i.test(file.name) && bytes.subarray(0, 8).toString('hex') === '89504e470d0a1a0a';
   return file.type === 'image/jpeg' && /\.jpe?g$/i.test(file.name) && bytes.subarray(0, 3).toString('hex') === 'ffd8ff';
-}
-
-async function postJson(url, method, token, body, extraHeaders) {
-  const response = await fetch(url, {
-    method, headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json', ...extraHeaders },
-    body: JSON.stringify(body), signal: AbortSignal.timeout(8000)
-  });
-  if (!response.ok) throw new Error(new URL(url).hostname + ' returned ' + response.status);
-  return response.json();
 }
 
 module.exports = async (req, res) => {
@@ -56,38 +47,23 @@ module.exports = async (req, res) => {
   }
 
   const reference = 'KS-RFQ-' + createHash('sha256').update(id).digest('hex').slice(0, 16).toUpperCase();
-  const details = Object.entries(input).filter(([, value]) => value).map(([key, value]) => key + ': ' + value).join('\n');
-  const { AIRTABLE_TOKEN, AIRTABLE_BASE_ID, AIRTABLE_RFQ_TABLE, RESEND_API_KEY, RFQ_FROM, RFQ_TO } = process.env;
-  const table = 'https://api.airtable.com/v0/' + encodeURIComponent(AIRTABLE_BASE_ID) + '/' + encodeURIComponent(AIRTABLE_RFQ_TABLE);
-  let record;
+  const endpoint = process.env.KS_RFQ_GOOGLE_URL;
+  if (!/^https:\/\/script\.google\.com\/macros\/s\/[a-zA-Z0-9_-]+\/exec$/.test(endpoint)) {
+    return res.status(503).json({ error: 'Online submission is temporarily unavailable. Please use WhatsApp.' });
+  }
+  const payload = JSON.stringify({ reference, input, attachment });
+  const time = Date.now();
+  const signature = createHmac('sha256', process.env.KS_RFQ_SHARED_SECRET).update(time + '.' + payload).digest('base64url');
   try {
-    const saved = await postJson(table, 'PATCH', AIRTABLE_TOKEN, {
-      performUpsert: { fieldsToMergeOn: ['Reference'] },
-      records: [{ fields: { Reference: reference, Name: input.Name, Company: input.Company, Email: input.Email, Product: input.Product, Quantity: input.Quantity, Destination: input.Destination, Details: details } }]
+    const response = await fetch(endpoint, {
+      method: 'POST', redirect: 'follow', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ time, payload, signature }), signal: AbortSignal.timeout(26000)
     });
-    record = saved.records[0];
-    if (!record.fields.Status) await postJson(table + '/' + record.id, 'PATCH', AIRTABLE_TOKEN, { fields: { Status: 'New' } });
-    if (attachment && !record.fields.Attachment?.length) {
-      const upload = 'https://content.airtable.com/v0/' + encodeURIComponent(AIRTABLE_BASE_ID) + '/' + record.id + '/Attachment/uploadAttachment';
-      await postJson(upload, 'POST', AIRTABLE_TOKEN, { contentType: attachment.type, filename: attachment.name, file: attachment.data });
-    }
+    const result = response.ok ? await response.json() : null;
+    if (!result?.ok) throw new Error('Google storage did not confirm the write');
+    return res.status(201).json({ reference, notified: result.notified === true });
   } catch (error) {
-    console.error('RFQ tracker operation failed', reference, error.message);
-    return res.status(502).json({ error: 'We could not confirm the enquiry and its attachment. Please retry or use WhatsApp.' });
+    console.error('KS RFQ submission failed', reference, error.message);
+    return res.status(502).json({ error: 'We could not confirm the save. Please retry or use WhatsApp.' });
   }
-
-  try {
-    if (record.fields.Notification !== 'Sent') {
-      await postJson('https://api.resend.com/emails', 'POST', RESEND_API_KEY, {
-        from: RFQ_FROM, to: [RFQ_TO], reply_to: input.Email, subject: reference + ' · Website enquiry',
-        text: reference + '\n\n' + details,
-        ...(attachment ? { attachments: [{ filename: attachment.name, content: attachment.data }] } : {})
-      }, { 'Idempotency-Key': reference });
-      await postJson(table + '/' + record.id, 'PATCH', AIRTABLE_TOKEN, { fields: { Notification: 'Sent' } });
-    }
-  } catch (error) {
-    console.error('RFQ notification failed', reference, error.message);
-    return res.status(201).json({ reference, notified: false });
-  }
-  return res.status(201).json({ reference, notified: true });
 };
